@@ -30,15 +30,38 @@ Everything else — `git status`, `git diff`, `gh pr create`, `gh issue list`, e
 | `gh_pr_files` | Changed-files diffstat (status, +adds/-dels, renames), no patch blobs | Token-reducing summary for un-checked-out PRs |
 | `gh_run_view` | Workflow run status + job list | Token-reducing summary |
 | `gh_run_job_view` | Per-job details and (large) step logs | Helps when CI logs are massive |
-| `gh_pr_review_threads` | Inline review comments grouped into threads, filterable by bot/human/active/outdated/resolved/unresolved | REST + GraphQL combined; `gh` cannot do this |
+| `gh_pr_review_threads` | Inline review comments grouped into threads, filterable by bot/human/active/outdated/resolved/unresolved | REST + GraphQL combined, all pages; unchanged comment pages are cached by ETag |
 | `gh_pr_resolve_thread` | Mark a review thread resolved | GraphQL mutation only |
 | `gh_pr_unresolve_thread` | Mark a review thread unresolved | GraphQL mutation only |
+| `gh_pr_resolve_threads` | Reply to and resolve selected threads, dry run by default | Checks head and threads before each write; one call for the batch |
 | `gh_pr_reply_comment` | Reply to a specific inline review comment by id | REST; no `gh` equivalent |
 | `gh_pr_edit_comment` | Edit an existing review comment | REST; no `gh` equivalent |
 | `gh_pr_delete_comment` | Delete a review comment | REST; no `gh` equivalent |
 | `gh_pr_add_review` | Submit a review with inline comments at specific lines | REST; `gh pr review` only supports top-level body |
 
 Recommended permission setup: allow everything in this server, and (separately) deny `Bash(gh api …)` so the model is funnelled through these helpers rather than rolling its own API calls.
+
+### Resolving several threads
+
+`gh_pr_resolve_threads` takes the PR number, the full head SHA you reviewed, and the threads you selected. Copy each `resolve_id` from `gh_pr_review_threads`. This example replies to one thread and only resolves another:
+
+```json
+{
+  "pr": 42,
+  "expected_head_sha": "4f0c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c",
+  "threads": [
+    {"resolve_id": "PRRT_kwDOAbc123", "reply": "Fixed in 4f0c2a9."},
+    {"resolve_id": "PRRT_kwDOAbc456"}
+  ],
+  "dry_run": true
+}
+```
+
+- `dry_run` defaults to `true`. It checks the whole batch and writes nothing. After you approve the planned actions, send the same input with `"dry_run": false`. The tool cannot verify approval, so your client's confirmation rules still apply, including for human threads.
+- The batch is not atomic. It stops at the first changed head or unconfirmed write, fails the call, and lists the items to retry in `unfinished`. A reply or resolution reported as `unknown` may have reached GitHub.
+- On retry, an identical reply that you already posted on the thread is reused. This also applies to an identical reply from an earlier conversation on that thread.
+- Already resolved threads are skipped. `"reply_status": "not_posted"` marks a reply that was not posted.
+- Replies to bot threads are rejected, as are replies while you have a pending review on the PR.
 
 ### GitHub Enterprise
 
@@ -113,6 +136,7 @@ src/gh_mcp/
     ├── pr_list.py             # pr_list
     ├── pr_review.py           # pr_add_review, pr_reply_comment
     ├── pr_resolve_thread.py   # pr_resolve_thread, pr_unresolve_thread
+    ├── pr_resolve_threads.py  # pr_resolve_threads
     ├── pr_edit_comment.py
     ├── pr_delete_comment.py
     └── run_view.py            # run_view, run_job_view

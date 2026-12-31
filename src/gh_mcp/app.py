@@ -11,7 +11,8 @@ mcp = MCPServer(
         "gh_pr_files, gh_pr_review_threads, gh_run_view, gh_run_job_view) compose verbose gh/API "
         "output into short text. The rest post or modify review content "
         "(gh_pr_add_review, gh_pr_reply_comment, gh_pr_edit_comment, "
-        "gh_pr_delete_comment, gh_pr_resolve_thread, gh_pr_unresolve_thread). "
+        "gh_pr_delete_comment, gh_pr_resolve_thread, gh_pr_unresolve_thread, "
+        "gh_pr_resolve_threads). "
         "Use plain git and gh from the shell for everything else."
     ),
 )

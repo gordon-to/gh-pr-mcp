@@ -51,6 +51,7 @@ src/gh_mcp/
     pr_list.py               — pr_list
     pr_review.py             — pr_add_review, pr_reply_comment
     pr_resolve_thread.py     — pr_resolve_thread, pr_unresolve_thread
+    pr_resolve_threads.py    — pr_resolve_threads
     pr_edit_comment.py
     pr_delete_comment.py
     run_view.py              — run_view, run_job_view
@@ -67,7 +68,7 @@ tests/
 
 ## Permission levels
 
-Tool names match Claude Code's `settings.json` permissions. All thirteen tools are intended to be `allow` — the model picks them when the structured output or API access is worth it. Pair this with a Bash deny on `gh api …` so direct API calls go through these helpers instead.
+Tool names match Claude Code's `settings.json` permissions. All fourteen tools are intended to be `allow` — the model picks them when the structured output or API access is worth it. Pair this with a Bash deny on `gh api …` so direct API calls go through these helpers instead.
 
 | Tool | Permission | Notes |
 |------|-----------|-------|
@@ -76,6 +77,7 @@ Tool names match Claude Code's `settings.json` permissions. All thirteen tools a
 | `gh_pr_add_review`, `gh_pr_reply_comment` | `allow` | Posts review content |
 | `gh_pr_edit_comment`, `gh_pr_delete_comment` | `allow` | Modifies review content |
 | `gh_pr_resolve_thread`, `gh_pr_unresolve_thread` | `allow` | GraphQL mutations |
+| `gh_pr_resolve_threads` | `allow` | Batch reply + resolve. Dry run by default; `dry_run=false` needs user approval |
 
 ## Adding a new tool
 
