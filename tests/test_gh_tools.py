@@ -24,6 +24,7 @@ from gh_mcp.tools.gh import (
     pr_list,
     pr_reply_comment,
     pr_resolve_thread,
+    pr_resolve_threads,
     pr_review_threads,
     pr_unresolve_thread,
     pr_view,
@@ -1160,3 +1161,301 @@ def test_run_job_view_job_name_without_run_id_raises():
 def test_registered_tool_reports_command_error_as_failed_call():
     with pytest.raises(ToolError, match="thread_id must be a non-empty string"):
         asyncio.run(mcp.call_tool("gh_pr_resolve_thread", {"thread_id": ""}))
+
+
+_HEAD = "a" * 40
+_NEW_HEAD = "b" * 40
+
+
+def _comment(body="please fix", mine=False, bot=False, database_id=1):
+    return {
+        "databaseId": database_id,
+        "body": body,
+        "state": "SUBMITTED",
+        "viewerDidAuthor": mine,
+        "author": {"__typename": "Bot" if bot else "User"},
+    }
+
+
+class _FakeGitHub:
+    """stands in for subprocess.run, keeping PR state across GraphQL calls."""
+
+    def __init__(self, *ids, page_size=100):
+        self.threads = {i: {"resolved": False, "comments": [_comment()]} for i in ids}
+        self.page_size = page_size
+        self.head = _HEAD
+        self.state = "OPEN"
+        self.pending_reviews = 0
+        self.mutations: list[tuple[str, str]] = []
+        self.api_calls: list[list[str]] = []
+        self.fail: str | None = None
+        self.after_mutation = lambda: None
+
+    def __call__(self, args, **kwargs):
+        if args[:2] == ["git", "remote"]:
+            return _git_remote("github.corp.example")
+        self.api_calls.append(args)
+        payload = json.loads(kwargs["input"])
+        query, variables = payload["query"], payload["variables"]
+        if "addPullRequestReviewThreadReply" in query:
+            data = self._reply(variables["id"], variables["body"])
+        elif "resolveReviewThread" in query:
+            data = self._resolve(variables["id"])
+        elif "node(id:" in query:
+            data = {"node": self._thread(variables["id"], variables["cursor"])}
+        else:
+            data = {"repository": {"pullRequest": self._pr(variables["cursor"])}}
+        if data is None:
+            return _mock_run(returncode=1, stderr="HTTP 502")
+        return _mock_run(stdout=json.dumps({"data": data}))
+
+    def _page(self, items, cursor):
+        start = int(cursor or 0)
+        end = start + self.page_size
+        info = {"hasNextPage": end < len(items), "endCursor": str(end)}
+        return {"pageInfo": info, "nodes": items[start:end]}
+
+    def _pr(self, cursor):
+        nodes = [
+            {"id": i, "isResolved": t["resolved"]} for i, t in self.threads.items()
+        ]
+        return {
+            "id": "PR_1",
+            "state": self.state,
+            "headRefOid": self.head,
+            "reviewThreads": self._page(nodes, cursor),
+        }
+
+    def _thread(self, thread_id, cursor):
+        thread = self.threads[thread_id]
+        return {
+            "id": thread_id,
+            "isResolved": thread["resolved"],
+            "pullRequest": {
+                "id": "PR_1",
+                "state": self.state,
+                "headRefOid": self.head,
+                "reviews": {"totalCount": self.pending_reviews},
+            },
+            "comments": self._page(thread["comments"], cursor),
+        }
+
+    def _reply(self, thread_id, body):
+        self.mutations.append(("reply", thread_id))
+        if self.fail == "reply":
+            return None
+        comment = _comment(body, mine=True, database_id=900 + len(self.mutations))
+        self.threads[thread_id]["comments"].append(comment)
+        self.after_mutation()
+        return {"addPullRequestReviewThreadReply": {"comment": comment}}
+
+    def _resolve(self, thread_id):
+        self.mutations.append(("resolve", thread_id))
+        if self.fail == "resolve":
+            return None
+        self.threads[thread_id]["resolved"] = True
+        self.after_mutation()
+        thread = {"id": thread_id, "isResolved": True}
+        return {"resolveReviewThread": {"thread": thread}}
+
+
+def _batch(fake, threads, **kwargs):
+    kwargs.setdefault("repo", "owner/name")
+    with patch("subprocess.run", side_effect=fake):
+        return json.loads(pr_resolve_threads(7, _HEAD, threads, **kwargs))
+
+
+def _failed_batch(fake, threads):
+    with pytest.raises(CommandError) as e:
+        _batch(fake, threads, dry_run=False)
+    return json.loads(str(e.value))
+
+
+_MIXED = [{"resolve_id": "PRRT_a", "reply": "fixed"}, {"resolve_id": "PRRT_b"}]
+
+
+def test_pr_resolve_threads_mixed_actions_leave_unselected_alone():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b", "PRRT_c")
+    out = _batch(fake, _MIXED, dry_run=False)
+    assert fake.mutations == [
+        ("reply", "PRRT_a"),
+        ("resolve", "PRRT_a"),
+        ("resolve", "PRRT_b"),
+    ]
+    assert out["success"] is True
+    assert out["remaining_unresolved"] == 1
+    assert out["observed_head_sha"] == _HEAD
+    first, second = out["results"]
+    assert (first["reply_status"], first["reply_id"]) == ("posted", 901)
+    assert (second["reply_status"], second["resolution_status"]) == ("none", "resolved")
+
+
+def test_pr_resolve_threads_dry_run_is_the_default():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    out = _batch(fake, _MIXED)
+    assert fake.mutations == []
+    assert out["dry_run"] is True
+    assert out["remaining_unresolved"] == 2
+    assert [r["reply_status"] for r in out["results"]] == ["would_post", "none"]
+    assert {r["resolution_status"] for r in out["results"]} == {"would_resolve"}
+
+
+def test_pr_resolve_threads_paginates_threads_and_comments():
+    fake = _FakeGitHub("PRRT_x", "PRRT_y", "PRRT_a", page_size=1)
+    fake.threads["PRRT_a"]["comments"] += [
+        _comment("other"),
+        _comment("fixed", mine=True, database_id=55),
+    ]
+    out = _batch(fake, [{"resolve_id": "PRRT_a", "reply": "fixed"}], dry_run=False)
+    assert fake.mutations == [("resolve", "PRRT_a")]
+    assert out["results"][0]["reply_id"] == 55
+    assert out["remaining_unresolved"] == 2
+
+
+def test_pr_resolve_threads_targets_enterprise_host():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    _batch(fake, _MIXED, dry_run=False)
+    assert all(
+        call[:4] == ["gh", "api", "--hostname", "github.corp.example"]
+        for call in fake.api_calls
+    )
+
+
+def test_pr_resolve_threads_rejects_thread_from_another_pr():
+    fake = _FakeGitHub("PRRT_a")
+    with pytest.raises(CommandError, match="not review threads of PR #7: PRRT_z"):
+        _batch(
+            fake, [{"resolve_id": "PRRT_a"}, {"resolve_id": "PRRT_z"}], dry_run=False
+        )
+    assert fake.mutations == []
+
+
+@pytest.mark.parametrize(
+    "threads",
+    [
+        [],
+        [{}],
+        [{"resolve_id": "123"}],
+        [{"resolve_id": "PRRT_a"}, {"resolve_id": "PRRT_a"}],
+        [{"resolve_id": "PRRT_a", "reply": "  "}],
+        [{"resolve_id": "PRRT_a", "body": "typo"}],
+    ],
+)
+def test_pr_resolve_threads_rejects_bad_input_before_any_call(threads):
+    fake = _FakeGitHub("PRRT_a")
+    with pytest.raises(CommandError):
+        _batch(fake, threads, dry_run=False)
+    assert fake.api_calls == []
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "message"),
+    [
+        ("head", _NEW_HEAD, "head mismatch"),
+        ("state", "MERGED", "not OPEN"),
+        ("pending_reviews", 1, "pending review"),
+    ],
+)
+def test_pr_resolve_threads_preflight_rejects_pr_state(attribute, value, message):
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    setattr(fake, attribute, value)
+    with pytest.raises(CommandError, match=message):
+        _batch(fake, _MIXED, dry_run=False)
+    assert fake.mutations == []
+
+
+def test_pr_resolve_threads_rejects_reply_to_bot_before_writing():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    fake.threads["PRRT_b"]["comments"] = [_comment(bot=True)]
+    threads = [{"resolve_id": "PRRT_a"}, {"resolve_id": "PRRT_b", "reply": "ok"}]
+    with pytest.raises(CommandError, match="bot thread"):
+        _batch(fake, threads, dry_run=False)
+    assert fake.mutations == []
+
+
+def test_pr_resolve_threads_stops_when_head_changes_after_reply():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    fake.after_mutation = lambda: setattr(fake, "head", _NEW_HEAD)
+    out = _failed_batch(fake, _MIXED)
+    assert fake.mutations == [("reply", "PRRT_a")]
+    assert out["success"] is False
+    assert out["observed_head_sha"] == _NEW_HEAD
+    assert out["results"][0]["reply_status"] == "posted"
+    assert out["results"][0]["resolution_status"] == "not_attempted"
+    assert out["results"][1]["resolution_status"] == "not_attempted"
+    assert out["unfinished"] == _MIXED
+
+
+def test_pr_resolve_threads_failed_reply_does_not_resolve():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    fake.fail = "reply"
+    out = _failed_batch(fake, _MIXED)
+    assert fake.mutations == [("reply", "PRRT_a")]
+    assert out["results"][0]["reply_status"] == "unknown"
+    assert "HTTP 502" in out["results"][0]["error"]
+    assert out["unfinished"] == _MIXED
+
+
+def test_pr_resolve_threads_retry_reuses_posted_reply():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    fake.fail = "resolve"
+    first = _failed_batch(fake, _MIXED)
+    assert first["results"][0]["resolution_status"] == "unknown"
+    fake.fail = None
+    fake.mutations.clear()
+    out = _batch(fake, first["unfinished"], dry_run=False)
+    assert fake.mutations == [("resolve", "PRRT_a"), ("resolve", "PRRT_b")]
+    assert out["results"][0]["reply_status"] == "reused"
+    assert out["results"][0]["reply_id"] == first["results"][0]["reply_id"]
+
+
+def test_pr_resolve_threads_skips_resolved_and_reports_unposted_reply():
+    fake = _FakeGitHub("PRRT_a", "PRRT_b")
+    fake.threads["PRRT_a"]["resolved"] = True
+    out = _batch(fake, _MIXED, dry_run=False)
+    assert fake.mutations == [("resolve", "PRRT_b")]
+    assert out["results"][0]["reply_status"] == "not_posted"
+    assert out["results"][0]["resolution_status"] == "already_resolved"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"repository": {"pullRequest": None}},
+        {
+            "repository": {
+                "pullRequest": {
+                    "id": "PR_1",
+                    "state": "OPEN",
+                    "headRefOid": _HEAD,
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": None},
+                        "nodes": [],
+                    },
+                }
+            }
+        },
+    ],
+)
+def test_pr_resolve_threads_rejects_incomplete_response(data):
+    response = _mock_run(stdout=json.dumps({"data": data}))
+    with pytest.raises(CommandError, match="incomplete response"):
+        _batch(lambda *a, **k: response, [{"resolve_id": "PRRT_a"}])
+
+
+async def test_pr_resolve_threads_partial_failure_is_a_tool_error():
+    fake = _FakeGitHub("PRRT_a")
+    fake.fail = "resolve"
+    arguments = {
+        "pr": 7,
+        "expected_head_sha": _HEAD,
+        "threads": [{"resolve_id": "PRRT_a"}],
+        "dry_run": False,
+        "repo": "owner/name",
+    }
+    with (
+        patch("subprocess.run", side_effect=fake),
+        pytest.raises(ToolError, match='"success":false'),
+    ):
+        await mcp.call_tool("gh_pr_resolve_threads", arguments)
