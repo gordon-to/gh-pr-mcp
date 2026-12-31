@@ -31,7 +31,7 @@ from gh_mcp.tools.gh import (
     run_job_view,
     run_view,
 )
-from gh_mcp.tools.gh._api import _remote_host, _repo_args, _url_host
+from gh_mcp.tools.gh._api import _page_cache, _remote_host, _repo_args, _url_host
 
 
 def _mock_run(returncode: int = 0, stdout: str = "", stderr: str = ""):
@@ -40,6 +40,11 @@ def _mock_run(returncode: int = 0, stdout: str = "", stderr: str = ""):
     m.stdout = stdout
     m.stderr = stderr
     return m
+
+
+@pytest.fixture(autouse=True)
+def _empty_page_cache():
+    _page_cache.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -568,6 +573,17 @@ def _make_comment(
     }
 
 
+def _page(items: list | None, etag: str = '"v1"') -> MagicMock:
+    """Stands in for `gh api --include`, where items=None is a 304."""
+    if items is None:
+        return _mock_run(
+            returncode=1,
+            stdout=f"HTTP/2.0 304 Not Modified\nEtag: {etag}\n\n",
+            stderr="gh: HTTP 304",
+        )
+    return _mock_run(stdout=f"HTTP/2.0 200 OK\nEtag: {etag}\n\n{json.dumps(items)}")
+
+
 def _git_remote(host: str = "") -> MagicMock:
     """stand-in for the `git remote -v` host probe each gh api call makes."""
     if not host:
@@ -594,11 +610,20 @@ def _threads_side_effect(
             }
         )
     graphql = {
-        "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": nodes,
+                    }
+                }
+            }
+        }
     }
     return [
         _git_remote(host),
-        _mock_run(stdout=json.dumps(comments)),
+        _page(comments),
         _git_remote(host),
         _mock_run(stdout=json.dumps(graphql)),
     ]
@@ -797,6 +822,81 @@ def test_pr_review_threads_missing_meta_defaults_to_empty():
 # ---------------------------------------------------------------------------
 # pr_add_review
 # ---------------------------------------------------------------------------
+
+
+def _threads_page(ids: list[int], end_cursor: str | None = None) -> MagicMock:
+    threads = {
+        "pageInfo": {"hasNextPage": bool(end_cursor), "endCursor": end_cursor},
+        "nodes": [
+            {
+                "id": f"PRRT_{i}",
+                "isResolved": True,
+                "comments": {"nodes": [{"databaseId": i}]},
+            }
+            for i in ids
+        ],
+    }
+    data = {"repository": {"pullRequest": {"reviewThreads": threads}}}
+    return _mock_run(stdout=json.dumps({"data": data}))
+
+
+def _read_threads(*responses: MagicMock) -> tuple[dict, list]:
+    calls = []
+    remaining = iter(responses)
+
+    def run(args, **kwargs):
+        if args[0] == "git":
+            return _git_remote()
+        calls.append((args, kwargs))
+        return next(remaining)
+
+    with patch("subprocess.run", side_effect=run):
+        return json.loads(pr_review_threads("5", repo="o/r")), calls
+
+
+def _comments(first: int, last: int) -> list[dict]:
+    return [_make_comment(i, "alice", "x") for i in range(first, last + 1)]
+
+
+def test_pr_review_threads_reads_every_page():
+    result, calls = _read_threads(
+        _page(_comments(1, 100)),
+        _page(_comments(101, 101)),
+        _threads_page([1], end_cursor="next"),
+        _threads_page([101]),
+    )
+    assert result["summary"]["total"] == 101
+    assert result["threads"][-1]["resolve_id"] == "PRRT_101"
+    assert calls[1][0][-1].endswith("per_page=100&page=2")
+    assert json.loads(calls[3][1]["input"])["variables"]["cursor"] == "next"
+
+
+def test_pr_review_threads_revalidates_cached_comments():
+    _read_threads(_page(_comments(1, 1)), _threads_page([]))
+    result, calls = _read_threads(_page(None), _threads_page([1]))
+    assert 'If-None-Match: "v1"' in calls[0][0]
+    assert result["threads"][0]["body"] == "x"
+    assert result["threads"][0]["resolved"] is True
+
+
+def test_pr_review_threads_replaces_changed_page():
+    _read_threads(_page(_comments(1, 1)), _threads_page([]))
+    result, _ = _read_threads(_page(_comments(1, 2), etag='"v2"'), _threads_page([]))
+    assert result["summary"]["total"] == 2
+
+
+def test_pr_review_threads_finds_new_page_behind_unchanged_full_page():
+    _read_threads(_page(_comments(1, 100)), _page([]), _threads_page([]))
+    result, _ = _read_threads(
+        _page(None), _page(_comments(101, 101), etag='"v2"'), _threads_page([])
+    )
+    assert result["summary"]["total"] == 101
+
+
+def test_pr_review_threads_failed_revalidation_raises():
+    _read_threads(_page(_comments(1, 1)), _threads_page([]))
+    with pytest.raises(CommandError, match="HTTP 502"):
+        _read_threads(_mock_run(returncode=1, stderr="HTTP 502"))
 
 
 def test_pr_add_review_posts_to_reviews_endpoint():

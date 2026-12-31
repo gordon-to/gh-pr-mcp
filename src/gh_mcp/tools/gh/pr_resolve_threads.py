@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from ...app import tool
 from ...run import CommandError
-from ._api import _gh_api_graphql
+from ._api import _gh_api_graphql, _next_cursor
 from .pr_resolve_thread import _RESOLVE, _validate_thread_id
 from .pr_view import _resolve_owner_name
 
@@ -128,15 +128,6 @@ def _parse_actions(threads: list[dict]) -> list[_Action]:
 def _comparable(body: str) -> str:
     """ignores the line-ending and trailing-whitespace changes GitHub may make."""
     return body.replace("\r\n", "\n").rstrip()
-
-
-def _next_cursor(page_info: dict, previous: str | None) -> str | None:
-    if page_info["hasNextPage"] is False:
-        return None
-    cursor = page_info["endCursor"]
-    if page_info["hasNextPage"] is not True or not cursor or cursor == previous:
-        raise CommandError("incomplete response: pagination cannot advance")
-    return cursor
 
 
 def _fetch_pr(

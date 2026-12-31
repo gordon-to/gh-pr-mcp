@@ -30,7 +30,7 @@ Everything else — `git status`, `git diff`, `gh pr create`, `gh issue list`, e
 | `gh_pr_files` | Changed-files diffstat (status, +adds/-dels, renames), no patch blobs | Token-reducing summary for un-checked-out PRs |
 | `gh_run_view` | Workflow run status + job list | Token-reducing summary |
 | `gh_run_job_view` | Per-job details and (large) step logs | Helps when CI logs are massive |
-| `gh_pr_review_threads` | Inline review comments grouped into threads, filterable by bot/human/active/outdated/resolved/unresolved | REST + GraphQL combined; `gh` cannot do this |
+| `gh_pr_review_threads` | Inline review comments grouped into threads, filterable by bot/human/active/outdated/resolved/unresolved | REST + GraphQL combined, all pages; unchanged comment pages are cached by ETag |
 | `gh_pr_resolve_thread` | Mark a review thread resolved | GraphQL mutation only |
 | `gh_pr_unresolve_thread` | Mark a review thread unresolved | GraphQL mutation only |
 | `gh_pr_resolve_threads` | Reply to and resolve selected threads, dry run by default | Checks head and threads before each write; one call for the batch |

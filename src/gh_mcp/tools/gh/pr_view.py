@@ -4,7 +4,15 @@ from typing import TypedDict
 
 from ...app import tool
 from ...run import CommandError, format_result, resolve_cwd, run_ok
-from ._api import _api_repo, _gh_api_get, _gh_api_graphql, _repo_args, _split_repo
+from ._api import (
+    _api_repo,
+    _gh_api_get,
+    _gh_api_get_pages,
+    _gh_api_graphql,
+    _next_cursor,
+    _repo_args,
+    _split_repo,
+)
 
 
 class Author(TypedDict):
@@ -145,10 +153,11 @@ def _format_review_requests(requests: list[dict]) -> str:
 
 
 _THREADS_QUERY = """
-query($owner: String!, $name: String!, $number: Int!) {
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id
           isResolved
@@ -191,16 +200,25 @@ def _resolve_owner_name(repo: str, cwd: str = ".") -> tuple[str, str]:
 def _fetch_thread_meta(pr: int, repo: str, cwd: str = ".") -> dict[int, dict]:
     """map root-comment databaseId -> {resolve_id, resolved}."""
     owner, name = _resolve_owner_name(repo, cwd=cwd)
-    data = _gh_api_graphql(
-        _THREADS_QUERY,
-        {"owner": owner, "name": name, "number": pr},
-        cwd=cwd,
-        repo=repo,
-    )
-    threads = (
-        ((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads")
-        or {}
-    ).get("nodes") or []
+    threads: list[dict] = []
+    cursor = None
+    while True:
+        data = _gh_api_graphql(
+            _THREADS_QUERY,
+            {"owner": owner, "name": name, "number": pr, "cursor": cursor},
+            cwd=cwd,
+            repo=repo,
+        )
+        try:
+            page = data["repository"]["pullRequest"]["reviewThreads"]
+            threads += page["nodes"]
+            cursor = _next_cursor(page["pageInfo"], cursor)
+        except (KeyError, TypeError) as e:
+            raise CommandError(
+                f"incomplete response while reading threads of PR #{pr}: {e!r}"
+            ) from e
+        if cursor is None:
+            break
     out: dict[int, dict] = {}
     for t in threads:
         comments = ((t.get("comments") or {}).get("nodes")) or []
@@ -225,7 +243,7 @@ def pr_review_threads(
 ) -> str:
     """fetch inline review comment threads on a PR, structured for agent use.
 
-    Returns JSON with a 'threads' list and a 'summary'. Each thread:
+    Returns every thread on the PR as JSON with a 'threads' list and a 'summary'. Each thread:
       thread_id  — numeric comment id; pass to gh_pr_reply_comment to reply
       resolve_id — GraphQL node id; pass to gh_pr_resolve_thread / gh_pr_unresolve_thread
       resolved   — true if the thread has been marked resolved on GitHub
@@ -256,8 +274,10 @@ def pr_review_threads(
             f"unknown kind {kind!r}: use 'bot', 'human', 'outdated', 'active', 'resolved', or 'unresolved'"
         )
 
-    endpoint = f"repos/{_api_repo(repo)}/pulls/{pr}/comments?per_page=100"
-    comments: list[dict] = json.loads(_gh_api_get(endpoint, cwd=repo_path, repo=repo))
+    endpoint = f"repos/{_api_repo(repo)}/pulls/{pr}/comments"
+    pages = _gh_api_get_pages(endpoint, cwd=repo_path, repo=repo)
+    # a comment can repeat if the list shifts between page requests
+    comments: list[dict] = list({c["id"]: c for c in pages}.values())
     thread_meta = _fetch_thread_meta(int(pr), repo, cwd=repo_path)
 
     roots: dict[int, dict] = {}
