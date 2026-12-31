@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
-authors = [{ name = "Adam Gordon", email = "adam.gordon@light.works" }]
+authors = [{ name = "Adam Gordon", email = "3723289+gordon-to@users.noreply.github.com" }]
 keywords = ["mcp", "github", "gh", "pull-request", "code-review", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
